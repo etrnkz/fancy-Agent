@@ -1,0 +1,78 @@
+"""Unit tests for fancy-agent."""
+
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import chat  # noqa: E402
+
+
+def test_extract_code_blocks_filters_shell_only():
+    text = (
+        "Here:\n"
+        "```powershell\nGet-ChildItem\n```\n"
+        "```python\nprint('hi')\n```\n"
+        "```bash\r\nls -la\r\n```\n"
+        "```\necho hi\n```\n"
+        "```json\n{\"a\": 1}\n```\n"
+    )
+    blocks = chat.extract_code_blocks(text)
+    assert blocks == [
+        ("powershell", "Get-ChildItem"),
+        ("bash", "ls -la"),
+        ("", "echo hi"),
+    ]
+    assert len(chat.extract_code_blocks(text, shell_only=False)) == 5
+
+
+def test_extract_code_blocks_empty_and_no_trailing_newline():
+    assert chat.extract_code_blocks("") == []
+    assert chat.extract_code_blocks("```bash\necho ok```") == [("bash", "echo ok")]
+
+
+def test_parse_fallback_models_from_env(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL_FALLBACKS", "m1, m2 , , m3")
+    assert chat.parse_fallback_models() == ["m1", "m2", "m3"]
+    monkeypatch.delenv("GEMINI_MODEL_FALLBACKS")
+    assert "gemini-2.0-flash" in chat.parse_fallback_models()
+
+
+def test_build_system_prompt_matches_os():
+    with patch.object(chat, "is_windows", return_value=True):
+        assert "PowerShell" in chat.build_system_prompt()
+    with patch.object(chat, "is_windows", return_value=False):
+        assert "Bash" in chat.build_system_prompt()
+
+
+def test_get_api_key_from_env(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "  test-key  ")
+    assert chat.get_api_key() == "test-key"
+
+
+def test_get_api_key_missing_exits(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with patch.object(chat, "getpass", return_value=""):
+        with pytest.raises(SystemExit, match="GEMINI_API_KEY"):
+            chat.get_api_key()
+
+
+def test_run_command_timeout():
+    with pytest.raises(Exception):
+        chat.run_command("python -c \"import time; time.sleep(5)\"", "bash", timeout=1)
+
+
+def test_execute_blocks_respects_declined_confirm():
+    with patch.object(chat.Confirm, "ask", return_value=False), patch.object(
+        chat, "run_command"
+    ) as mock_run:
+        chat.execute_blocks([("bash", "echo danger")])
+        mock_run.assert_not_called()
+
+
+def test_main_handles_eof():
+    with patch.object(chat.console, "input", side_effect=EOFError):
+        chat.main()
