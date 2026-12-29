@@ -9,6 +9,7 @@ from random import choice
 from rich.box import ROUNDED
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm
 
@@ -22,12 +23,21 @@ except ImportError:  # pragma: no cover - optional at import time for tests
     types = None
 
 DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
-COMMAND_TIMEOUT = int(os.environ.get("FANCY_AGENT_TIMEOUT", "120"))
 MAX_FIX_DEPTH = 3
 
-SHELL_LANGS = {"", "powershell", "pwsh", "ps1", "bash", "sh", "shell", "zsh", "cmd", "bat", "dos"}
-WINDOWS_LANGS = {"cmd", "bat", "dos", "powershell", "pwsh", "ps1"}
-POSIX_LANGS = {"bash", "sh", "shell", "zsh", "powershell", "pwsh"}
+SHELL_LANGS = {"powershell", "pwsh", "ps1", "bash", "sh", "shell", "zsh", "cmd", "bat", "dos"}
+
+
+def get_command_timeout() -> int:
+    raw = (os.environ.get("FANCY_AGENT_TIMEOUT") or "120").strip()
+    try:
+        val = int(raw)
+        return val if val > 0 else 120
+    except ValueError:
+        return 120
+
+
+COMMAND_TIMEOUT = get_command_timeout()
 
 WELCOME_MESSAGES = [
     "Welcome to your friendly neighborhood terminal wizard! ✨",
@@ -146,13 +156,14 @@ def _reset_chat_session():
     _client = None
 
 
-def _set_model_name(model_name: str, reason: str | None = None):
+def _set_model_name(model_name: str, reason: str | None = None, notify: bool = True):
     global _model_name, _model_notice
     clean = (model_name or "").strip()
     if not clean or clean == _model_name:
         return
     _model_name = clean
-    _model_notice = f"Switched model to '{_model_name}'" + (f" ({reason})" if reason else "")
+    if notify:
+        _model_notice = f"Switched model to '{_model_name}'" + (f" ({reason})" if reason else "")
 
 
 def send_message(text: str):
@@ -175,9 +186,14 @@ def send_message(text: str):
                         _set_model_name(candidate, reason="fallback")
                         _reset_chat_session()
                         return _get_chat_session().send_message(text)
-                    except genai_errors.ClientError:
-                        continue
-                _set_model_name(current)
+                    except genai_errors.ClientError as fb_exc:
+                        fb_lower = str(fb_exc).lower()
+                        if any(k in fb_lower for k in ("resource_exhausted", "quota", "not_found", "404")):
+                            continue
+                        _set_model_name(current, notify=False)
+                        _reset_chat_session()
+                        raise
+                _set_model_name(current, notify=False)
                 _reset_chat_session()
             raise
         if isinstance(exc, RuntimeError):
@@ -206,13 +222,14 @@ def extract_code_blocks(text: str, shell_only: bool = True) -> list[tuple[str, s
     return blocks
 
 
-def run_command(cmd: str, lang: str, timeout: int = COMMAND_TIMEOUT) -> subprocess.CompletedProcess:
+def run_command(cmd: str, lang: str, timeout: int | None = None) -> subprocess.CompletedProcess:
+    effective_timeout = timeout if (timeout is not None and timeout > 0) else get_command_timeout()
     lang = (lang or preferred_lang()).lower()
     if is_windows():
         if lang in ("cmd", "bat", "dos"):
             argv = ["cmd.exe", "/c", cmd]
         else:
-            argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd]
+            argv = ["powershell", "-NoProfile", "-Command", cmd]
     elif lang in ("powershell", "pwsh", "ps1"):
         argv = ["pwsh", "-NoProfile", "-Command", cmd]
     else:
@@ -224,7 +241,8 @@ def run_command(cmd: str, lang: str, timeout: int = COMMAND_TIMEOUT) -> subproce
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
+        errors="replace",
+        timeout=effective_timeout,
     )
 
 
@@ -247,7 +265,7 @@ def get_fix_suggestion(failed_cmd: str, error_msg: str) -> str:
 def execute_blocks(blocks: list[tuple[str, str]], depth: int = 0):
     for lang, cmd in blocks:
         lang = (lang or preferred_lang()).lower()
-        console.print(f"\n[bold violet]Found this command ({lang}):[/] [steel_blue1]'{cmd}'[/]")
+        console.print(f"\n[bold violet]Found this command ({escape(lang)}):[/] [steel_blue1]'{escape(cmd)}'[/]")
 
         if not Confirm.ask("[bold]Wanna give it a whirl?[/]", default=False):
             continue
@@ -257,15 +275,15 @@ def execute_blocks(blocks: list[tuple[str, str]], depth: int = 0):
             result = run_command(cmd, lang)
             console.print(f"[green]{choice(SUCCESS_MESSAGES)}[/green]")
             if result.stdout:
-                console.print(result.stdout)
+                console.print(result.stdout, markup=False)
         except subprocess.TimeoutExpired:
-            console.print(f"[red]Command timed out after {COMMAND_TIMEOUT}s.[/red]")
+            console.print(f"[red]Command timed out after {get_command_timeout()}s.[/red]")
         except FileNotFoundError as exc:
-            console.print(f"[red]Shell not found: {exc}[/red]")
+            console.print(f"[red]Shell not found: {escape(str(exc))}[/red]")
         except subprocess.CalledProcessError as exc:
             err_text = exc.stderr or exc.stdout or str(exc)
             console.print(f"[red]{choice(ERROR_MESSAGES)}[/red]")
-            console.print(err_text)
+            console.print(err_text, markup=False)
 
             if depth >= MAX_FIX_DEPTH:
                 console.print("[dim]Reached max auto-fix attempts.[/dim]")
@@ -285,7 +303,7 @@ def execute_blocks(blocks: list[tuple[str, str]], depth: int = 0):
                 )
             )
             new_commands = extract_code_blocks(solution)
-            if new_commands and Confirm.ask("[bold]Try the suggested fix?[/]", default=True):
+            if new_commands and Confirm.ask("[bold]Try the suggested fix?[/]", default=False):
                 execute_blocks(new_commands, depth=depth + 1)
 
 
@@ -310,12 +328,13 @@ def render_response(response_text: str):
 def handle_prompt(prompt: str, allow_retry: bool = True):
     global _model_notice
     try:
+        response_text = send_message(prompt).text or ""
         if _model_notice:
-            console.print(f"[yellow]{_model_notice}[/yellow]")
+            console.print(f"[yellow]{escape(_model_notice)}[/yellow]")
             _model_notice = None
-        render_response(send_message(prompt).text or "")
+        render_response(response_text)
     except SystemExit as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(f"[red]{escape(str(exc))}[/red]")
         raise
     except Exception as exc:
         if genai_errors is not None and isinstance(exc, genai_errors.ClientError):
@@ -325,11 +344,11 @@ def handle_prompt(prompt: str, allow_retry: bool = True):
                 if "limit: 0" in lower:
                     console.print("[red]Gemini quota appears to be 0 for this model/key.[/red]")
                     if _last_fallback_attempts:
-                        console.print("[dim]Tried models: " + ", ".join(_last_fallback_attempts) + "[/dim]")
+                        console.print("[dim]Tried models: " + escape(", ".join(_last_fallback_attempts)) + "[/dim]")
                     console.print("[dim]Set a different model via GEMINI_MODEL or GEMINI_MODEL_FALLBACKS.[/dim]")
                     return
 
-                match = re.search(r"retry in\s+([0-9.]+)s", lower)
+                match = re.search(r"retry in\s+(\d+(?:\.\d+)?)s", lower)
                 if match and allow_retry:
                     delay = min(max(float(match.group(1)), 1.0), 30.0)
                     console.print(f"[yellow]Rate limited. Waiting {delay:.1f}s then retrying once...[/yellow]")
@@ -338,11 +357,11 @@ def handle_prompt(prompt: str, allow_retry: bool = True):
                     return
 
             console.print("[red]Gemini API error[/red]")
-            console.print(f"[dim]{msg}[/dim]")
+            console.print(f"[dim]{escape(msg)}[/dim]")
             return
 
         console.print("[red]My internet hamster fell off the wheel! 🐹[/red]")
-        console.print(f"[dim]{type(exc).__name__}: {exc}[/dim]")
+        console.print(f"[dim]{escape(type(exc).__name__)}: {escape(str(exc))}[/dim]")
 
 
 def main():

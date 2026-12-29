@@ -1,6 +1,6 @@
 """Unit tests for fancy-agent."""
 
-import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -17,14 +17,13 @@ def test_extract_code_blocks_filters_shell_only():
         "```powershell\nGet-ChildItem\n```\n"
         "```python\nprint('hi')\n```\n"
         "```bash\r\nls -la\r\n```\n"
-        "```\necho hi\n```\n"
+        "```\nkey: value\n```\n"
         "```json\n{\"a\": 1}\n```\n"
     )
     blocks = chat.extract_code_blocks(text)
     assert blocks == [
         ("powershell", "Get-ChildItem"),
         ("bash", "ls -la"),
-        ("", "echo hi"),
     ]
     assert len(chat.extract_code_blocks(text, shell_only=False)) == 5
 
@@ -39,6 +38,15 @@ def test_parse_fallback_models_from_env(monkeypatch):
     assert chat.parse_fallback_models() == ["m1", "m2", "m3"]
     monkeypatch.delenv("GEMINI_MODEL_FALLBACKS")
     assert "gemini-2.0-flash" in chat.parse_fallback_models()
+
+
+def test_get_command_timeout_validation(monkeypatch):
+    monkeypatch.setenv("FANCY_AGENT_TIMEOUT", "notanumber")
+    assert chat.get_command_timeout() == 120
+    monkeypatch.setenv("FANCY_AGENT_TIMEOUT", "-5")
+    assert chat.get_command_timeout() == 120
+    monkeypatch.setenv("FANCY_AGENT_TIMEOUT", "30")
+    assert chat.get_command_timeout() == 30
 
 
 def test_build_system_prompt_matches_os():
@@ -61,8 +69,8 @@ def test_get_api_key_missing_exits(monkeypatch):
 
 
 def test_run_command_timeout():
-    with pytest.raises(Exception):
-        chat.run_command("python -c \"import time; time.sleep(5)\"", "bash", timeout=1)
+    with pytest.raises(subprocess.TimeoutExpired):
+        chat.run_command("Start-Sleep -Seconds 5" if chat.is_windows() else "sleep 5", chat.preferred_lang(), timeout=1)
 
 
 def test_execute_blocks_respects_declined_confirm():
@@ -71,6 +79,11 @@ def test_execute_blocks_respects_declined_confirm():
     ) as mock_run:
         chat.execute_blocks([("bash", "echo danger")])
         mock_run.assert_not_called()
+
+
+def test_rich_markup_in_errors_does_not_crash():
+    with patch.object(chat, "send_message", side_effect=RuntimeError("[/dim] [broken")):
+        chat.handle_prompt("hi")
 
 
 def test_main_handles_eof():
