@@ -8,7 +8,7 @@
 |---|---|---|
 | `GEMINI_API_KEY` | *(required)* | Google Gemini API key (prompted interactively if unset) |
 | `GEMINI_MODEL` | `gemini-2.0-flash` | Primary Gemini model |
-| `GEMINI_MODEL_FALLBACKS` | built-in list | Comma-separated fallback models on `quota=0` |
+| `GEMINI_MODEL_FALLBACKS` | `gemini-2.0-flash, gemini-2.0-flash-lite, gemini-1.5-flash, gemini-1.5-pro` | Comma-separated fallback models on `quota=0` |
 | `FANCY_AGENT_TIMEOUT` | `120` | Command execution timeout in seconds |
 
 ## Docker

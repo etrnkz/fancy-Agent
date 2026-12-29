@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - optional at import time for tests
     genai_errors = None
     types = None
 
-DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
+DEFAULT_MODEL = (os.environ.get("GEMINI_MODEL") or "").strip() or "gemini-2.0-flash"
 MAX_FIX_DEPTH = 3
 
 SHELL_LANGS = {"powershell", "pwsh", "ps1", "bash", "sh", "shell", "zsh", "cmd", "bat", "dos"}
@@ -35,9 +35,6 @@ def get_command_timeout() -> int:
         return val if val > 0 else 120
     except ValueError:
         return 120
-
-
-COMMAND_TIMEOUT = get_command_timeout()
 
 WELCOME_MESSAGES = [
     "Welcome to your friendly neighborhood terminal wizard! ✨",
@@ -102,14 +99,17 @@ def build_system_prompt() -> str:
 
 def parse_fallback_models() -> list[str]:
     raw = (os.environ.get("GEMINI_MODEL_FALLBACKS") or "").strip()
-    if raw:
-        return [m.strip() for m in raw.split(",") if m.strip()]
-    return [
-        "gemini-2.0-flash",
-        "gemini-2.0-flash-lite",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-    ]
+    candidates = (
+        [m.strip() for m in raw.split(",") if m.strip()]
+        if raw
+        else [
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-1.5-flash",
+            "gemini-1.5-pro",
+        ]
+    )
+    return list(dict.fromkeys(candidates))
 
 
 def get_api_key() -> str:
@@ -168,33 +168,39 @@ def _set_model_name(model_name: str, reason: str | None = None, notify: bool = T
 
 def send_message(text: str):
     """Send a message with one closed-client retry and quota=0 model fallback."""
-    global _last_fallback_attempts
+    global _last_fallback_attempts, _model_notice
     try:
         return _get_chat_session().send_message(text)
     except Exception as exc:
         is_client_err = genai_errors is not None and isinstance(exc, genai_errors.ClientError)
         if is_client_err:
             lower = str(exc).lower()
-            if "resource_exhausted" in lower and "limit: 0" in lower:
+            if "resource_exhausted" in lower and re.search(r"limit:\s*0\b", lower):
                 current = _model_name
                 _last_fallback_attempts = [current]
-                for candidate in parse_fallback_models():
-                    if candidate == current:
-                        continue
-                    try:
-                        _last_fallback_attempts.append(candidate)
-                        _set_model_name(candidate, reason="fallback")
-                        _reset_chat_session()
-                        return _get_chat_session().send_message(text)
-                    except genai_errors.ClientError as fb_exc:
-                        fb_lower = str(fb_exc).lower()
-                        if any(k in fb_lower for k in ("resource_exhausted", "quota", "not_found", "404")):
+                switched = False
+                try:
+                    for candidate in parse_fallback_models():
+                        if candidate == current:
                             continue
+                        try:
+                            _last_fallback_attempts.append(candidate)
+                            _set_model_name(candidate, reason="fallback", notify=False)
+                            _reset_chat_session()
+                            res = _get_chat_session().send_message(text)
+                            _model_notice = f"Switched model to '{candidate}' (fallback)"
+                            switched = True
+                            return res
+                        except genai_errors.ClientError as fb_exc:
+                            fb_lower = str(fb_exc).lower()
+                            if any(k in fb_lower for k in ("resource_exhausted", "quota", "not_found", "404")):
+                                continue
+                            raise
+                finally:
+                    if not switched:
                         _set_model_name(current, notify=False)
+                        _model_notice = None
                         _reset_chat_session()
-                        raise
-                _set_model_name(current, notify=False)
-                _reset_chat_session()
             raise
         if isinstance(exc, RuntimeError):
             msg = str(exc).lower()
@@ -209,7 +215,10 @@ def extract_code_blocks(text: str, shell_only: bool = True) -> list[tuple[str, s
     if not text:
         return []
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    pattern = re.compile(r"```(?P<lang>[\w+-]*)[ \t]*\n(?P<body>.*?)```", re.DOTALL)
+    pattern = re.compile(
+        r"^[ \t]*```(?P<lang>[\w+-]*)[ \t]*\n(?P<body>.*?)(?:^[ \t]*```[ \t]*$|(?<![`])```[ \t]*$)",
+        re.DOTALL | re.MULTILINE,
+    )
     blocks: list[tuple[str, str]] = []
     for match in pattern.finditer(normalized):
         lang = (match.group("lang") or "").strip().lower()
@@ -267,19 +276,26 @@ def execute_blocks(blocks: list[tuple[str, str]], depth: int = 0):
         lang = (lang or preferred_lang()).lower()
         console.print(f"\n[bold violet]Found this command ({escape(lang)}):[/] [steel_blue1]'{escape(cmd)}'[/]")
 
-        if not Confirm.ask("[bold]Wanna give it a whirl?[/]", default=False):
+        try:
+            confirmed = Confirm.ask("[bold]Wanna give it a whirl?[/]", default=False)
+        except (EOFError, KeyboardInterrupt):
+            console.print("[dim]Skipped.[/dim]")
+            return
+
+        if not confirmed:
             continue
 
+        timeout = get_command_timeout()
         try:
             console.print("[dim]Working my magic...[/dim]")
-            result = run_command(cmd, lang)
+            result = run_command(cmd, lang, timeout=timeout)
             console.print(f"[green]{choice(SUCCESS_MESSAGES)}[/green]")
             if result.stdout:
                 console.print(result.stdout, markup=False)
         except subprocess.TimeoutExpired:
-            console.print(f"[red]Command timed out after {get_command_timeout()}s.[/red]")
-        except FileNotFoundError as exc:
-            console.print(f"[red]Shell not found: {escape(str(exc))}[/red]")
+            console.print(f"[red]Command timed out after {timeout}s.[/red]")
+        except OSError as exc:
+            console.print(f"[red]Could not run command: {escape(str(exc))}[/red]")
         except subprocess.CalledProcessError as exc:
             err_text = exc.stderr or exc.stdout or str(exc)
             console.print(f"[red]{choice(ERROR_MESSAGES)}[/red]")
@@ -303,8 +319,14 @@ def execute_blocks(blocks: list[tuple[str, str]], depth: int = 0):
                 )
             )
             new_commands = extract_code_blocks(solution)
-            if new_commands and Confirm.ask("[bold]Try the suggested fix?[/]", default=False):
-                execute_blocks(new_commands, depth=depth + 1)
+            if new_commands:
+                try:
+                    retry = Confirm.ask("[bold]Try the suggested fix?[/]", default=False)
+                except (EOFError, KeyboardInterrupt):
+                    console.print("[dim]Skipped.[/dim]")
+                    return
+                if retry:
+                    execute_blocks(new_commands, depth=depth + 1)
 
 
 def render_response(response_text: str):
@@ -329,10 +351,6 @@ def handle_prompt(prompt: str, allow_retry: bool = True):
     global _model_notice
     try:
         response_text = send_message(prompt).text or ""
-        if _model_notice:
-            console.print(f"[yellow]{escape(_model_notice)}[/yellow]")
-            _model_notice = None
-        render_response(response_text)
     except SystemExit as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise
@@ -341,7 +359,7 @@ def handle_prompt(prompt: str, allow_retry: bool = True):
             msg = str(exc)
             lower = msg.lower()
             if "resource_exhausted" in lower or "quota" in lower or "rate" in lower:
-                if "limit: 0" in lower:
+                if re.search(r"limit:\s*0\b", lower):
                     console.print("[red]Gemini quota appears to be 0 for this model/key.[/red]")
                     if _last_fallback_attempts:
                         console.print("[dim]Tried models: " + escape(", ".join(_last_fallback_attempts)) + "[/dim]")
@@ -362,6 +380,12 @@ def handle_prompt(prompt: str, allow_retry: bool = True):
 
         console.print("[red]My internet hamster fell off the wheel! 🐹[/red]")
         console.print(f"[dim]{escape(type(exc).__name__)}: {escape(str(exc))}[/dim]")
+        return
+
+    if _model_notice:
+        console.print(f"[yellow]{escape(_model_notice)}[/yellow]")
+        _model_notice = None
+    render_response(response_text)
 
 
 def main():

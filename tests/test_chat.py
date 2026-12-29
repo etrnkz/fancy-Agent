@@ -89,3 +89,47 @@ def test_rich_markup_in_errors_does_not_crash():
 def test_main_handles_eof():
     with patch.object(chat.console, "input", side_effect=EOFError):
         chat.main()
+
+
+def test_parse_fallback_models_deduplicates(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL_FALLBACKS", "m1, m1, m2, m1")
+    assert chat.parse_fallback_models() == ["m1", "m2"]
+
+
+def test_extract_code_blocks_ignores_inline_triple_backticks():
+    md = '```bash\necho "```"\necho after\n```'
+    assert chat.extract_code_blocks(md) == [("bash", 'echo "```"\necho after')]
+
+
+def test_execute_blocks_handles_eof_and_oserror():
+    with patch.object(chat.Confirm, "ask", side_effect=EOFError):
+        chat.execute_blocks([("bash", "echo hi")])
+    with patch.object(chat.Confirm, "ask", return_value=True), patch.object(
+        chat, "run_command", side_effect=PermissionError("denied")
+    ):
+        chat.execute_blocks([("bash", "echo hi")])
+
+
+def test_fallback_clears_notice_on_total_failure():
+    class FakeClientError(Exception):
+        pass
+
+    class FakeErrors:
+        ClientError = FakeClientError
+
+    orig_model = chat._model_name
+    orig_notice = chat._model_notice
+    try:
+        chat._model_name = "primary-model"
+        chat._model_notice = None
+        fake_session = type("S", (), {"send_message": lambda self, t: (_ for _ in ()).throw(FakeClientError("RESOURCE_EXHAUSTED limit:0"))})()
+        with patch.object(chat, "genai_errors", FakeErrors), patch.object(
+            chat, "_get_chat_session", return_value=fake_session
+        ), patch.object(chat, "parse_fallback_models", return_value=["fb1", "fb2"]):
+            with pytest.raises(FakeClientError):
+                chat.send_message("hi")
+            assert chat._model_name == "primary-model"
+            assert chat._model_notice is None
+    finally:
+        chat._model_name = orig_model
+        chat._model_notice = orig_notice
